@@ -60,10 +60,11 @@ export async function mostrarEstadisticas(vista, anio = Number(new Date().toLoca
   const resumen = datos.resumen;
   const diferencia = resumen.ventas - resumen.anterior;
   const margen = resumen.ventas - resumen.costo;
+  const totalNeto = Number(datos.efectivo.cobros) - Number(datos.efectivo.gastos) - Number(datos.efectivo.comisiones);
   const anios = [...new Set([...datos.anios, anio, anio - 1])].filter(valor => valor >= 2000).sort((a, b) => b - a);
   const indicadores = [
     ['Ingresos', dinero(resumen.ventasTotal), `${resumen.pedidos} pedidos + ventas externas`],
-    ['Total', dinero(resumen.ventasTotal), `Ingresos registrados en ${anio}`],
+    ['Total neto', dinero(totalNeto), `Ingresos cobrados menos gastos y comisiones en ${anio}`],
     ['Gastos', dinero(datos.efectivo.gastos), `Año ${anio}`],
     ['Descuentos en pedidos', 'Ver pedidos', 'Aplicados al total por cobrar']
   ];
