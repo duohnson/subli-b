@@ -5,8 +5,9 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm install --prod --frozen-lockfile && pnpm store prune
 
 COPY --chown=node:node . .
 RUN mkdir -p /app/archivos && chown -R node:node /app/archivos

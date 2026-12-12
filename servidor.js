@@ -17,7 +17,20 @@ import { procesarNotificaciones } from './servidor/notificaciones.js';
 
 const carpeta = path.dirname(fileURLToPath(import.meta.url));
 const aplicacion = express();
-const intentos = new Map();
+class LimitadorIntentos {
+  #intentos = new Map();
+
+  limitar(peticion, categoria, maximo) {
+    const clave = `${categoria}-${peticion.ip}`;
+    const ahora = Date.now();
+    for (const [llave, valor] of this.#intentos) if (valor.vence < ahora) this.#intentos.delete(llave);
+    const registro = this.#intentos.get(clave) || { cantidad: 0, vence: ahora + 15 * 60000 };
+    registro.cantidad++;
+    this.#intentos.set(clave, registro);
+    exigir(registro.cantidad <= maximo, 'Demasiados intentos. Intentá de nuevo en 15 minutos', 429);
+  }
+}
+const limitadorIntentos = new LimitadorIntentos();
 const subir = multer({ dest: path.join(carpeta, 'archivos'), limits: { fileSize: 5 * 1024 * 1024, files: 1 } });
 const origen = new URL(process.env.URL_PUBLICA || 'http://localhost:3000').origin;
 // guardar una huella del token de sesion en vez del token q lleva el navegador
@@ -47,15 +60,6 @@ aplicacion.get('/catalogo', (peticion, respuesta) => respuesta.sendFile(path.joi
 aplicacion.get('/administracion', (peticion, respuesta) => respuesta.sendFile(path.join(carpeta, 'administracion.html'), { headers: { 'Cache-Control': 'no-store' } }));
 aplicacion.get('/administracion.html', (peticion, respuesta) => respuesta.sendFile(path.join(carpeta, 'administracion.html'), { headers: { 'Cache-Control': 'no-store' } }));
 
-function limitar(peticion, categoria, maximo) {
-  const clave = `${categoria}-${peticion.ip}`;
-  const ahora = Date.now();
-  for (const [llave, valor] of intentos) if (valor.vence < ahora) intentos.delete(llave);
-  const registro = intentos.get(clave) || { cantidad: 0, vence: ahora + 15 * 60000 };
-  registro.cantidad++;
-  intentos.set(clave, registro);
-  exigir(registro.cantidad <= maximo, 'Demasiados intentos. Intentá de nuevo en 15 minutos', 429);
-}
 async function autenticar(peticion, respuesta, siguiente) {
   const token = peticion.headers.cookie?.split(';').map(parte => parte.trim()).find(parte => parte.startsWith('sesion='))?.slice(7);
   exigir(token, 'Ingresá con tu usuario y contraseña', 401);
@@ -71,7 +75,7 @@ function administrador(peticion, respuesta, siguiente) {
 }
 
 aplicacion.post('/api/ingresar', async (peticion, respuesta) => {
-  limitar(peticion, 'ingresar', 15);
+  limitadorIntentos.limitar(peticion, 'ingresar', 15);
   const [usuario] = await sql`SELECT * FROM usuarios WHERE correo = ${correo(peticion.body.correo)} AND activo`;
   exigir(usuario && comprobarClave(peticion.body.clave, usuario.clave), 'Correo o contraseña incorrectos', 401);
   const token = randomBytes(32).toString('hex');
@@ -83,7 +87,7 @@ aplicacion.post('/api/salir', autenticar, async (peticion, respuesta) => {
   respuesta.clearCookie('sesion', opcionesCookie).json({ mensaje: 'Sesión cerrada' });
 });
 aplicacion.post('/api/privado/cambiar-clave', autenticar, async (peticion, respuesta) => {
-  limitar(peticion, `cambiar-clave-${peticion.usuario.id}`, 10);
+  limitadorIntentos.limitar(peticion, `cambiar-clave-${peticion.usuario.id}`, 10);
   const [usuario] = await sql`SELECT clave FROM usuarios WHERE id = ${peticion.usuario.id} AND activo`;
   exigir(usuario && comprobarClave(peticion.body.clave_anterior, usuario.clave), 'La contraseña anterior es incorrecta', 400);
   const nueva = guardarClave(peticion.body.clave_nueva);
@@ -101,12 +105,12 @@ aplicacion.get('/media/:id', async (peticion, respuesta) => {
   respuesta.type(medio.tipo).sendFile(path.join(carpeta, 'archivos', medio.ruta));
 });
 aplicacion.post('/api/solicitudes', async (peticion, respuesta) => {
-  limitar(peticion, 'solicitar', 20);
+  limitadorIntentos.limitar(peticion, 'solicitar', 20);
   const pedido = await crearPedido(peticion.body);
   respuesta.status(201).json({ id: pedido.id, codigo: pedido.codigo, total: pedido.total });
 });
 aplicacion.get('/api/seguimiento/:codigo', async (peticion, respuesta) => {
-  limitar(peticion, 'seguimiento', 150);
+  limitadorIntentos.limitar(peticion, 'seguimiento', 150);
   const [pedido] = await sql`SELECT p.id, p.estado, p.total, p.instrucciones, p.fecha_prometida, p.vista_previa, p.diseno_aprobado, COALESCE(sum(m.monto), 0) AS pagado FROM pedidos p LEFT JOIN movimientos m ON m.pedido_id = p.id WHERE p.codigo = ${texto(peticion.params.codigo)} GROUP BY p.id`;
   exigir(pedido, 'No se encontró ese pedido', 404);
   const archivos = await sql`SELECT id, nombre, es_previa FROM archivos WHERE pedido_id = ${pedido.id}`;
@@ -114,17 +118,17 @@ aplicacion.get('/api/seguimiento/:codigo', async (peticion, respuesta) => {
   respuesta.json({ ...pedido, archivos, partidas, enlace: `${origen}/#seguimiento=${encodeURIComponent(peticion.params.codigo)}` });
 });
 aplicacion.get('/api/seguimiento-numero/:id', async (peticion, respuesta) => {
-  limitar(peticion, 'seguimiento-numero', 150);
+  limitadorIntentos.limitar(peticion, 'seguimiento-numero', 150);
   const [pedido] = await sql`SELECT p.id, p.estado, p.total, p.fecha_prometida, COALESCE(sum(m.monto), 0) AS pagado FROM pedidos p LEFT JOIN movimientos m ON m.pedido_id = p.id WHERE p.id = ${entero(peticion.params.id)} GROUP BY p.id`;
   exigir(pedido, 'No se encontró ese pedido', 404);
   respuesta.json({ ...pedido, instrucciones: '', vista_previa: false, diseno_aprobado: false, archivos: [], partidas: [], modo_publico: true });
 });
 aplicacion.patch('/api/seguimiento/:codigo', async (peticion, respuesta) => {
-  limitar(peticion, 'editar-pedido', 30);
+  limitadorIntentos.limitar(peticion, 'editar-pedido', 30);
   respuesta.json(await editarPedidoCliente(texto(peticion.params.codigo), peticion.body));
 });
 aplicacion.post('/api/seguimiento/:codigo/aprobar', async (peticion, respuesta) => {
-  limitar(peticion, 'aprobar-diseno', 30);
+  limitadorIntentos.limitar(peticion, 'aprobar-diseno', 30);
   respuesta.json(await aprobarDiseno(texto(peticion.params.codigo)));
 });
 async function guardarArchivo(peticion, respuesta) {
@@ -152,7 +156,7 @@ async function guardarArchivo(peticion, respuesta) {
     throw error;
   }
 }
-aplicacion.post('/api/seguimiento/:codigo/archivos', (peticion, respuesta, siguiente) => { limitar(peticion, 'archivos', 30); siguiente(); }, subir.single('imagen'), guardarArchivo);
+aplicacion.post('/api/seguimiento/:codigo/archivos', (peticion, respuesta, siguiente) => { limitadorIntentos.limitar(peticion, 'archivos', 30); siguiente(); }, subir.single('imagen'), guardarArchivo);
 aplicacion.get('/api/seguimiento/:codigo/archivos/:id', async (peticion, respuesta) => {
   const [archivo] = await sql`SELECT a.* FROM archivos a JOIN pedidos p ON p.id = a.pedido_id WHERE p.codigo = ${texto(peticion.params.codigo)} AND a.id = ${entero(peticion.params.id)}`;
   exigir(archivo, 'Archivo no encontrado', 404);
