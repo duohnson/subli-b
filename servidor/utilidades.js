@@ -35,17 +35,24 @@ export function fecha(valor) {
   exigir(/^\d{4}-\d{2}-\d{2}$/.test(valor) && !Number.isNaN(Date.parse(valor)) && new Date(valor).toISOString().slice(0, 10) === valor, 'Fecha inválida');
   return valor;
 }
-export function guardarClave(clave) {
-  exigir(typeof clave === 'string' && clave.length >= 12, 'La contraseña debe tener al menos 12 caracteres');
-  const sal = randomBytes(16).toString('hex');
-  return `${sal}:${scryptSync(clave, sal, 64).toString('hex')}`;
+class GestorClaves {
+  guardar(clave) {
+    exigir(typeof clave === 'string' && clave.length >= 12, 'La contraseña debe tener al menos 12 caracteres');
+    const sal = randomBytes(16).toString('hex');
+    return `${sal}:${scryptSync(clave, sal, 64).toString('hex')}`;
+  }
+
+  comprobar(clave, guardada) {
+    const [sal, resumen] = guardada.split(':');
+    const esperado = Buffer.from(resumen, 'hex');
+    // comparar sin cortar al primer caracter distinto para no filtrar pistas por el tiempo
+    return timingSafeEqual(esperado, scryptSync(String(clave), sal, esperado.length));
+  }
 }
-export function comprobarClave(clave, guardada) {
-  const [sal, resumen] = guardada.split(':');
-  const esperado = Buffer.from(resumen, 'hex');
-  // comparar sin cortar al primer caracter distinto para no filtrar pistas por el tiempo
-  return timingSafeEqual(esperado, scryptSync(String(clave), sal, esperado.length));
-}
+
+const gestorClaves = new GestorClaves();
+export const guardarClave = gestorClaves.guardar.bind(gestorClaves);
+export const comprobarClave = gestorClaves.comprobar.bind(gestorClaves);
 export function calcularPrecio(datos) {
   const producto = numeroOpcional(datos.producto ?? 0);
   const materiales = numeroOpcional(datos.materiales ?? 0);

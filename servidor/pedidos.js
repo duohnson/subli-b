@@ -37,51 +37,72 @@ export async function crearPedido(datos, privado = false, vendedor = null, conex
   });
 }
 
-export async function cambiarEstado(id, estado, codigo = null, conexion = sql, notificar = true) {
-  return conexion.begin(async consulta => {
-    const [pedido] = await consulta`SELECT * FROM pedidos WHERE id = ${id} FOR UPDATE`;
-    exigir(pedido, 'Pedido no encontrado', 404);
-    if (codigo !== null) {
-      exigir(pedido.codigo === codigo, 'Pedido no encontrado', 404);
-      if (pedido.estado === 'pendiente' && estado === 'pendiente') return pedido;
-    }
-    exigir(transiciones[pedido.estado].includes(estado), 'Ese cambio de estado no está permitido');
-    if (estado === 'pendiente') {
-      const necesidades = await consulta`
-        SELECT inventario_id, sum(cantidad) AS cantidad FROM (
-          SELECT variante_id AS inventario_id, cantidad FROM partidas WHERE pedido_id = ${id}
-          UNION ALL
-          SELECT r.material_id, p.cantidad * r.cantidad FROM partidas p JOIN recetas r ON r.variante_id = p.variante_id WHERE p.pedido_id = ${id}
-        ) materiales GROUP BY inventario_id ORDER BY inventario_id`;
-      // procesar los materiales por id para mantener el mismo orden de bloqueo
-      for (const necesidad of necesidades) {
-        // reservar solo si alcanza lo disponible, todo dentro del mismo update
-        const [material] = await consulta`UPDATE inventario SET reservado = reservado + ${necesidad.cantidad} WHERE id = ${necesidad.inventario_id} AND existencias - reservado >= ${necesidad.cantidad} RETURNING id`;
-        exigir(material, 'Inventario insuficiente. Revisá los productos y materiales');
-        await consulta`INSERT INTO reservas (pedido_id, inventario_id, cantidad) VALUES (${id}, ${material.id}, ${necesidad.cantidad})`;
+class GestorEstadosPedido {
+  #conexion;
+
+  constructor(conexion = sql) {
+    this.#conexion = conexion;
+  }
+
+  async cambiar(id, estado, codigo = null, conexion = this.#conexion, notificar = true) {
+    return conexion.begin(async consulta => {
+      const [pedido] = await consulta`SELECT * FROM pedidos WHERE id = ${id} FOR UPDATE`;
+      exigir(pedido, 'Pedido no encontrado', 404);
+      if (codigo !== null) {
+        exigir(pedido.codigo === codigo, 'Pedido no encontrado', 404);
+        if (pedido.estado === 'pendiente' && estado === 'pendiente') return pedido;
       }
+      exigir(transiciones[pedido.estado].includes(estado), 'Ese cambio de estado no está permitido');
+      if (estado === 'pendiente') await this.#reservarInventario(id, consulta);
+      if (estado === 'produccion') {
+        exigir(!pedido.vista_previa || pedido.diseno_aprobado, 'El cliente o el administrador debe aprobar el diseño antes de producir');
+        await this.#consumirReservas(id, consulta);
+      }
+      if (estado === 'cancelado') await this.#liberarReservas(id, consulta);
+      const [actualizado] = await consulta`UPDATE pedidos SET estado = ${estado} WHERE id = ${id} RETURNING *`;
+      if (estado === 'listo' && notificar) await this.#notificarPedidoListo(pedido, consulta);
+      return actualizado;
+    });
+  }
+
+  async #reservarInventario(id, consulta) {
+    const necesidades = await consulta`
+      SELECT inventario_id, sum(cantidad) AS cantidad FROM (
+        SELECT variante_id AS inventario_id, cantidad FROM partidas WHERE pedido_id = ${id}
+        UNION ALL
+        SELECT r.material_id, p.cantidad * r.cantidad FROM partidas p JOIN recetas r ON r.variante_id = p.variante_id WHERE p.pedido_id = ${id}
+      ) materiales GROUP BY inventario_id ORDER BY inventario_id`;
+    // mantener el orden por id para adquirir los bloqueos de inventario de forma consistente
+    for (const necesidad of necesidades) {
+      const [material] = await consulta`UPDATE inventario SET reservado = reservado + ${necesidad.cantidad} WHERE id = ${necesidad.inventario_id} AND existencias - reservado >= ${necesidad.cantidad} RETURNING id`;
+      exigir(material, 'Inventario insuficiente. Revisá los productos y materiales');
+      await consulta`INSERT INTO reservas (pedido_id, inventario_id, cantidad) VALUES (${id}, ${material.id}, ${necesidad.cantidad})`;
     }
-    if (estado === 'produccion') {
-      exigir(!pedido.vista_previa || pedido.diseno_aprobado, 'El cliente o el administrador debe aprobar el diseño antes de producir');
-      const reservas = await consulta`SELECT * FROM reservas WHERE pedido_id = ${id} AND NOT consumido ORDER BY inventario_id`;
-      for (const reserva of reservas) await consulta`UPDATE inventario SET existencias = existencias - ${reserva.cantidad}, reservado = reservado - ${reserva.cantidad} WHERE id = ${reserva.inventario_id}`;
-      await consulta`UPDATE reservas SET consumido = true WHERE pedido_id = ${id}`;
-    }
-    // liberar lo reservado sin aumentar la existencia fisica, porque aun no se habia consumido
-    if (estado === 'cancelado') {
-      const reservas = await consulta`SELECT * FROM reservas WHERE pedido_id = ${id} AND NOT consumido ORDER BY inventario_id`;
-      for (const reserva of reservas) await consulta`UPDATE inventario SET reservado = reservado - ${reserva.cantidad} WHERE id = ${reserva.inventario_id}`;
-      await consulta`DELETE FROM reservas WHERE pedido_id = ${id} AND NOT consumido`;
-    }
-    const [actualizado] = await consulta`UPDATE pedidos SET estado = ${estado} WHERE id = ${id} RETURNING *`;
-    if (estado === 'listo' && notificar) {
-      const [cliente] = await consulta`SELECT * FROM clientes WHERE id = ${pedido.cliente_id}`;
-      const mensaje = mensajeListo(cliente.nombre, id);
-      if (cliente.correo) await consulta`INSERT INTO notificaciones (clave, destinatario, asunto, mensaje) VALUES (${`listo-${id}`}, ${cliente.correo}, 'Tu pedido está listo · Subli’B', ${mensaje}) ON CONFLICT DO NOTHING`;
-    }
-    return actualizado;
-  });
+  }
+
+  async #consumirReservas(id, consulta) {
+    const reservas = await consulta`SELECT * FROM reservas WHERE pedido_id = ${id} AND NOT consumido ORDER BY inventario_id`;
+    for (const reserva of reservas) await consulta`UPDATE inventario SET existencias = existencias - ${reserva.cantidad}, reservado = reservado - ${reserva.cantidad} WHERE id = ${reserva.inventario_id}`;
+    await consulta`UPDATE reservas SET consumido = true WHERE pedido_id = ${id}`;
+  }
+
+  async #liberarReservas(id, consulta) {
+    // liberar lo reservado sin aumentar la existencia física porque aún no se consumió
+    const reservas = await consulta`SELECT * FROM reservas WHERE pedido_id = ${id} AND NOT consumido ORDER BY inventario_id`;
+    for (const reserva of reservas) await consulta`UPDATE inventario SET reservado = reservado - ${reserva.cantidad} WHERE id = ${reserva.inventario_id}`;
+    await consulta`DELETE FROM reservas WHERE pedido_id = ${id} AND NOT consumido`;
+  }
+
+  async #notificarPedidoListo(pedido, consulta) {
+    const [cliente] = await consulta`SELECT * FROM clientes WHERE id = ${pedido.cliente_id}`;
+    if (!cliente.correo) return;
+    const mensaje = mensajeListo(cliente.nombre, pedido.id);
+    await consulta`INSERT INTO notificaciones (clave, destinatario, asunto, mensaje) VALUES (${`listo-${pedido.id}`}, ${cliente.correo}, 'Tu pedido está listo · Subli’B', ${mensaje}) ON CONFLICT DO NOTHING`;
+  }
 }
+
+const gestorEstadosPedido = new GestorEstadosPedido();
+export const cambiarEstado = (...argumentos) => gestorEstadosPedido.cambiar(...argumentos);
 
 // sumar los pagos por pedido antes de unirlos para no repetir montos
 export async function listarPedidos() {
